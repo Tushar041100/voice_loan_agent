@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loan drop-off voice agent: demo</title>
+<style>
+  :root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--tx:#e8eaf0;--mut:#9aa3b2;--acc:#4f8cff;--ok:#3ecf8e;--bad:#ff6b6b}
+  *{box-sizing:border-box} body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+  main{max-width:960px;margin:0 auto;padding:16px;display:grid;gap:14px;grid-template-columns:1fr}
+  @media(min-width:860px){main{grid-template-columns:300px 1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+  h1{font-size:18px;margin:0 0 4px} h2{font-size:13px;margin:0 0 10px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+  label{display:block;font-size:12px;color:var(--mut);margin:8px 0 3px}
+  input,select,button{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:#0f1115;color:var(--tx);font:inherit}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:8px} .chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-size:14px}
+  .chk input{width:auto} button{background:var(--acc);border:0;font-weight:600;cursor:pointer} button.sec{background:#2a2f3a}
+  button:disabled{opacity:.5}
+  #chat{height:340px;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:4px}
+  .m{max-width:85%;padding:8px 12px;border-radius:12px;white-space:pre-wrap} .a{background:#232938;align-self:flex-start}
+  .c{background:var(--acc);align-self:flex-end} .sys{align-self:center;color:var(--mut);font-size:13px}
+  .bar{display:flex;gap:8px;margin-top:10px} .bar input{flex:1} .bar button{width:auto}
+  .pill{display:inline-block;padding:2px 8px;border-radius:99px;background:#2a2f3a;font-size:12px;margin:2px 4px 2px 0}
+  .ok{color:var(--ok)} .bad{color:var(--bad)} pre{white-space:pre-wrap;font-size:12px;color:var(--mut);margin:6px 0 0}
+  .hint{font-size:12px;color:var(--mut);margin-top:6px}
+</style>
+</head>
+<body>
+<main>
+  <section class="card">
+    <h1>Applicant &amp; gate</h1>
+    <div class="hint" id="health">checking…</div>
+    <label>Provider</label>
+    <select id="provider"><option value="groq">Groq (live LLM)</option><option value="mock">Mock (offline, deterministic)</option></select>
+    <label>App token (only if the server requires one)</label><input id="token" type="password" placeholder="optional">
+    <div class="row">
+      <div><label>Language</label><select id="language"></select></div>
+      <div><label>Stage</label><select id="stage"><option>eligibility</option><option selected>offer</option><option>verification</option><option>kyc</option><option>disbursal</option></select></div>
+    </div>
+    <div class="row">
+      <div><label>Amount (₹)</label><input id="amount" type="number" value="100000"></div>
+      <div><label>Tenure (mo)</label><input id="tenure" type="number" value="12"></div>
+    </div>
+    <div class="row">
+      <div><label>Rate (% p.a.)</label><input id="rate" type="number" value="18" step="0.5"></div>
+      <div><label>Income (₹/mo)</label><input id="income" type="number" value="40000"></div>
+    </div>
+    <label>Simulated local hour (blank = now, IST)</label><input id="hour" type="number" min="0" max="23" placeholder="e.g. 22 to see the window block">
+    <div class="chk"><input type="checkbox" id="calls" checked><span>Call consent</span></div>
+    <div class="chk"><input type="checkbox" id="rec" checked><span>Recording consent</span></div>
+    <div class="chk"><input type="checkbox" id="dnd"><span>On DND registry</span></div>
+    <div class="chk"><input type="checkbox" id="speak"><span>Speak agent replies</span></div>
+    <button id="start">Start call</button>
+    <button class="sec" id="sim" style="margin-top:8px">Run holdout simulation</button>
+  </section>
+
+  <section class="card">
+    <h2>Call</h2>
+    <div id="chat"><div class="m sys">Press “Start call”. Try: “The EMI is too high”, “I’m scared to share my bank statement”, “Is this a scam?”, “I’m busy, call tomorrow”, or “stop calling me”.</div></div>
+    <div class="bar">
+      <input id="msg" placeholder="Type as the customer…" disabled>
+      <button id="mic" class="sec" title="Voice input" disabled>🎙</button>
+      <button id="send" disabled>Send</button>
+    </div>
+    <div style="margin-top:12px">
+      <h2>Agent state</h2>
+      <div id="state" class="hint">No call yet.</div>
+    </div>
+    <div style="margin-top:12px">
+      <h2>Simulation</h2>
+      <pre id="simout">Not run.</pre>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const LANGS = {hi:"hi-IN",en:"en-IN",ta:"ta-IN",te:"te-IN",bn:"bn-IN",mr:"mr-IN",gu:"gu-IN",kn:"kn-IN",ml:"ml-IN",pa:"pa-IN",or:"or-IN"};
+for (const k in LANGS) $("language").add(new Option(k, k));
+let history = [], sig = "", active = false;
+
+const headers = () => { const h = {"content-type":"application/json"}; if ($("token").value) h["x-app-token"] = $("token").value; return h; };
+const applicant = () => ({language:$("language").value, stage:$("stage").value, requested_amount:+$("amount").value,
+  tenure_months:+$("tenure").value, offered_rate_pa:+$("rate").value, monthly_income:+$("income").value,
+  marketing_calls:$("calls").checked, call_recording:$("rec").checked, dnd_registered:$("dnd").checked,
+  hour: $("hour").value === "" ? null : +$("hour").value});
+function bubble(who, text){ const d=document.createElement("div"); d.className="m "+(who==="agent"?"a":who==="customer"?"c":"sys");
+  d.textContent=text; $("chat").appendChild(d); $("chat").scrollTop=1e9;
+  if (who==="agent" && $("speak").checked && "speechSynthesis" in window){ const u=new SpeechSynthesisUtterance(text); u.lang=LANGS[$("language").value]; speechSynthesis.speak(u);} }
+async function api(path, body){
+  const r = await fetch(path, {method: body?"POST":"GET", headers: headers(), body: body?JSON.stringify(body):undefined});
+  if (!r.ok) throw new Error((await r.json().catch(()=>({detail:r.statusText}))).detail || r.statusText);
+  return r.json();
+}
+function setActive(on){ active=on; $("msg").disabled=!on; $("send").disabled=!on; $("mic").disabled=!on; if(on) $("msg").focus(); }
+function render(r){
+  const cls = r.outcome==="recovered_link"||r.outcome==="callback" ? "ok" : (r.outcome==="handoff"||r.outcome==="opted_out" ? "bad" : "");
+  $("state").innerHTML = `<span class="pill">outcome: <b class="${cls}">${r.outcome}</b></span><span class="pill">objection: ${r.objection||"–"}</span>`
+    + `<span class="pill">guard blocks: ${r.guard_blocks}</span>` + (r.tool_trace||[]).map(t=>`<span class="pill">🔧 ${t}</span>`).join("");
+}
+$("start").onclick = async () => {
+  $("chat").innerHTML=""; history=[]; sig="";
+  try {
+    const r = await api("/api/turn", {applicant:applicant(), history:[], user_text:"", provider:$("provider").value});
+    if (r.blocked){ bubble("sys", "⛔ Call blocked by compliance gate: " + r.reason); setActive(false); $("state").textContent="No call placed (fail-closed gate)."; return; }
+    history=r.history; sig=r.sig; bubble("sys","✅ Gate passed. Call connected."); r.transcript.forEach(([w,t])=>bubble(w,t)); render(r); setActive(true);
+  } catch(e){ bubble("sys","Error: "+e.message); }
+};
+async function send(){
+  const text=$("msg").value.trim(); if(!text||!active) return; $("msg").value=""; bubble("customer",text); setActive(false);
+  try {
+    const r = await api("/api/turn", {applicant:applicant(), history, sig, user_text:text, provider:$("provider").value});
+    if (r.blocked){ bubble("sys","⛔ "+r.reason); return; }
+    const shown = history.filter(m=>m.role==="user"||(m.role==="assistant"&&m.content)).length + 1; // new messages only
+    r.transcript.slice(shown).forEach(([w,t])=>bubble(w,t));
+    history=r.history; sig=r.sig; render(r);
+    if (r.error) bubble("sys","⚠️ "+r.error);
+    if (r.done) bubble("sys","Call ended ("+r.outcome+")."); else setActive(true);
+  } catch(e){ bubble("sys","Error: "+e.message); setActive(true); }
+}
+$("send").onclick=send; $("msg").onkeydown=e=>{ if(e.key==="Enter") send(); };
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+$("mic").onclick = () => { if(!SR){ bubble("sys","Voice input not supported in this browser."); return; }
+  const rec=new SR(); rec.lang=LANGS[$("language").value]; rec.onresult=e=>{ $("msg").value=e.results[0][0].transcript; send(); }; rec.start(); };
+$("sim").onclick = async () => { $("simout").textContent="Running…";
+  try { const r = await api("/api/simulate?n=4000");
+    $("simout").textContent = `n=${r.n}\ntreatment ${(r.treat_rate*100).toFixed(2)}% | holdout ${(r.holdout_rate*100).toFixed(2)}%\n`
+      + `incremental lift ${r.lift_pp.toFixed(2)}pp (95% CI ${r.ci95_pp[0].toFixed(2)} to ${r.ci95_pp[1].toFixed(2)})\n`
+      + `naive "converted after call" ${(r.naive_called_conv*100).toFixed(1)}% (overstates)\n`
+      + `gate blocks: ${JSON.stringify(r.blocked)}\n(illustrative: uplift parameters are assumptions)`;
+  } catch(e){ $("simout").textContent="Error: "+e.message; } };
+api("/api/health").then(h=>{ $("health").innerHTML = `model <b>${h.model}</b> (fallback ${h.fallback_model}) · Groq key ${h.groq_key_set?'<span class="ok">set</span>':'<span class="bad">missing: use Mock</span>'}`;
+  if(!h.groq_key_set) $("provider").value="mock"; }).catch(()=>{ $("health").textContent="API unreachable"; });
+</script>
+</body>
+</html>
